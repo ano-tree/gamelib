@@ -28,7 +28,7 @@ cargo build --release
 # 产物：gamelib/target/release/gamelib.exe
 ```
 
-不想编译？直接下载 [Releases](https://github.com/ano-tree/gamelib/releases) 里的 `游戏库.exe`。
+不想编译？直接下载 [Release](https://github.com/ano-tree/gamelib/releases/latest) 里的 `gamelib-3.0.0-win64.zip`，解压得到 `游戏库.exe`，双击即用（无需安装任何运行环境）。
 
 ## 使用
 
