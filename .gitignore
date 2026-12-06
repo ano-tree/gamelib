@@ -13,6 +13,8 @@ gamelib.exe
 
 # 本地工具/调试临时文件
 _ghtmp/
+_tmp/
+_pylibs/
 *.png
 *.bmp
 .workbuddy/
