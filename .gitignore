@@ -1,0 +1,25 @@
+# 本机运行数据（含本地绝对路径、游戏列表，不上传）
+.gamelibrary.json
+*.gamelibrary.json
+
+# 构建产物
+gamelib/target/
+target/
+**/*.rs.bk
+
+# 便携版可执行文件（通过 Releases 分发，不进仓库）
+游戏库.exe
+gamelib.exe
+
+# 本地工具/调试临时文件
+_ghtmp/
+*.png
+*.bmp
+.workbuddy/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
