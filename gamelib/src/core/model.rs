@@ -5,7 +5,7 @@
 //! - 扫描在后台线程执行，通过 channel 回传结果，不阻塞 UI
 //! - 封面缓存采用 LRU，避免大图常驻内存
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -34,6 +34,8 @@ pub struct Game {
     pub play_seconds: i64,
     /// 来源根目录（用于按来源分组）
     pub root: PathBuf,
+    /// 移入回收站的时间（秒级 Unix 时间戳）；0 表示不在回收站
+    pub deleted_at: i64,
 }
 
 impl Game {
@@ -56,6 +58,7 @@ impl Game {
             last_played: 0,
             play_seconds: 0,
             root,
+            deleted_at: 0,
         }
     }
 
@@ -85,8 +88,12 @@ pub fn id_for(path: &Path) -> String {
 pub struct Store {
     /// 已添加的扫描根目录
     pub roots: Vec<PathBuf>,
+    /// 用户从库中移除的主程序路径（规范化），重扫时不再出现
+    pub ignored: Vec<PathBuf>,
     /// id -> 游戏
     pub games: HashMap<String, Game>,
+    /// 回收站：先从库中移除的游戏放在这里，可还原或彻底删除
+    pub trash: HashMap<String, Game>,
     /// 当前视图：all / recent / favorite
     pub view: String,
     /// 界面主题：auto / light / dark
@@ -110,19 +117,28 @@ impl Store {
         PathBuf::from(home).join(".gamelibrary.json")
     }
 
-    pub fn load() -> Store {
-        let path = Store::config_path();
-        let mut store = Store {
+    fn blank() -> Store {
+        Store {
             view: "all".into(),
             theme: "auto".into(),
             layout: "grid".into(),
             ..Default::default()
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return store;
-        };
+        }
+    }
+
+    pub fn load() -> Store {
+        let path = Store::config_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Store::from_json(&text),
+            Err(_) => Store::blank(),
+        }
+    }
+
+    /// 从 JSON 文本还原配置。缺少 ignored 等新字段的旧配置照常加载。
+    pub fn from_json(text: &str) -> Store {
+        let mut store = Store::blank();
         // 极简 JSON 解析：只支持我们自己写出的扁平结构
-        let Some(v) = JsonValue::parse(&text) else {
+        let Some(v) = JsonValue::parse(text) else {
             return store;
         };
         if let Some(JsonValue::Array(arr)) = v.get("roots") {
@@ -131,35 +147,23 @@ impl Store {
                 .filter_map(|x| x.as_str().map(PathBuf::from))
                 .collect();
         }
-        if let Some(JsonValue::Array(arr)) = v.get("games") {
-            for g in arr {
-                let Some(id) = g.get("id").and_then(|x| x.as_str()) else {
-                    continue;
-                };
-                let Some(exe) = g.get("exe").and_then(|x| x.as_str()) else {
-                    continue;
-                };
-                let exe = PathBuf::from(exe);
-                let mut game = Game::new(exe.clone());
-                game.id = id.to_string();
-                if let Some(n) = g.get("name").and_then(|x| x.as_str()) {
-                    game.name = n.to_string();
+        // 旧版配置没有 ignored 字段，读取后留空即可（向后兼容）
+        if let Some(JsonValue::Array(arr)) = v.get("ignored") {
+            store.ignored = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(PathBuf::from))
+                .collect();
+        }
+        // 旧版配置没有 trash 字段，读取后留空即可（向后兼容）
+        for key in ["games", "trash"] {
+            if let Some(JsonValue::Array(arr)) = v.get(key) {
+                for g in arr.iter().filter_map(parse_game) {
+                    if key == "trash" {
+                        store.trash.insert(g.id.clone(), g);
+                    } else {
+                        store.games.insert(g.id.clone(), g);
+                    }
                 }
-                game.cover = g.get("cover").and_then(|x| x.as_str()).map(PathBuf::from);
-                game.custom_cover = g
-                    .get("customCover")
-                    .and_then(|x| x.as_str())
-                    .map(PathBuf::from);
-                game.favorite = g.get("favorite").and_then(|x| x.as_bool()).unwrap_or(false);
-                game.plays = g.get("plays").and_then(|x| x.as_num()).unwrap_or(0.0) as u32;
-                game.last_played = g.get("lastPlayed").and_then(|x| x.as_num()).unwrap_or(0.0) as i64;
-                game.play_seconds = g.get("playSeconds").and_then(|x| x.as_num()).unwrap_or(0.0) as i64;
-                game.root = g
-                    .get("root")
-                    .and_then(|x| x.as_str())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| game.dir.clone());
-                store.games.insert(game.id.clone(), game);
             }
         }
         if let Some(s) = v.get("view").and_then(|x| x.as_str()) {
@@ -175,7 +179,11 @@ impl Store {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Store::config_path();
+        std::fs::write(Store::config_path(), self.to_json())
+    }
+
+    /// 序列化为 JSON 文本（save 与单元测试共用）。
+    pub fn to_json(&self) -> String {
         let mut out = String::new();
         out.push_str("{\n  \"view\": ");
         out.push_str(&json_str(&self.view));
@@ -190,41 +198,19 @@ impl Store {
             }
             out.push_str(&json_str(&win_path(r)));
         }
-        out.push_str("],\n  \"games\": [\n");
-        let mut sorted: Vec<&Game> = self.games.values().collect();
-        sorted.sort_by(|a, b| a.name.cmp(&b.name));
-        for (i, g) in sorted.iter().enumerate() {
-            out.push_str("    {");
-            out.push_str(&format!("\"id\": {}, ", json_str(&g.id)));
-            out.push_str(&format!("\"name\": {}, ", json_str(&g.name)));
-            out.push_str(&format!("\"exe\": {}, ", json_str(&win_path(&g.exe))));
-            out.push_str(&format!("\"root\": {}, ", json_str(&win_path(&g.root))));
-            out.push_str(&format!(
-                "\"cover\": {}, ",
-                g.cover
-                    .as_ref()
-                    .map(|c| json_str(&win_path(c)))
-                    .unwrap_or_else(|| "null".into())
-            ));
-            out.push_str(&format!(
-                "\"customCover\": {}, ",
-                g.custom_cover
-                    .as_ref()
-                    .map(|c| json_str(&win_path(c)))
-                    .unwrap_or_else(|| "null".into())
-            ));
-            out.push_str(&format!("\"favorite\": {}, ", g.favorite));
-            out.push_str(&format!("\"plays\": {}, ", g.plays));
-            out.push_str(&format!("\"lastPlayed\": {}, ", g.last_played));
-            out.push_str(&format!("\"playSeconds\": {}", g.play_seconds));
-            out.push('}');
-            if i + 1 < sorted.len() {
+        out.push_str("],\n  \"ignored\": [");
+        for (i, p) in self.ignored.iter().enumerate() {
+            if i > 0 {
                 out.push(',');
             }
-            out.push('\n');
+            out.push_str(&json_str(&normalize_exe_path(p)));
         }
-        out.push_str("  ]\n}\n");
-        std::fs::write(path, out)
+        out.push_str("],\n  \"trash\": ");
+        push_game_array(&mut out, &self.trash);
+        out.push_str(",\n  \"games\": ");
+        push_game_array(&mut out, &self.games);
+        out.push_str("\n}\n");
+        out
     }
 
     /// 记录一次启动
@@ -234,6 +220,280 @@ impl Store {
             g.last_played = now_secs();
         }
     }
+
+    /// 累计一次游玩时长（游戏进程退出后调用）。
+    /// seconds 为本次实际运行秒数；同时刷新 lastPlayed。
+    pub fn add_play_seconds(&mut self, id: &str, seconds: u32) -> bool {
+        if let Some(g) = self.games.get_mut(id) {
+            g.play_seconds += seconds as i64;
+            g.last_played = now_secs();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 规范化后的忽略键集合（供扫描线程使用）
+    pub fn ignored_keys(&self) -> Vec<String> {
+        self.ignored.iter().map(|p| normalize_exe_path(p)).collect()
+    }
+
+    /// 该主程序是否已被用户忽略
+    pub fn is_ignored(&self, exe: &Path) -> bool {
+        let key = normalize_exe_path(exe);
+        self.ignored.iter().any(|p| normalize_exe_path(p) == key)
+    }
+
+    /// 移入回收站：记录主程序路径防止重扫复活，把条目放进回收站，不碰磁盘文件。
+    pub fn trash_game(&mut self, id: &str) -> bool {
+        let Some(mut game) = self.games.remove(id) else {
+            return false;
+        };
+        if !self.is_ignored(&game.exe) {
+            self.ignored.push(PathBuf::from(normalize_exe_path(&game.exe)));
+        }
+        game.deleted_at = now_secs();
+        self.trash.insert(id.to_string(), game);
+        true
+    }
+
+    /// 兼容旧调用：等同于移入回收站。
+    pub fn ignore_game(&mut self, id: &str) {
+        self.trash_game(id);
+    }
+
+    /// 从回收站还原：清除忽略标记并放回游戏列表。
+    pub fn restore_game(&mut self, id: &str) -> bool {
+        let Some(mut game) = self.trash.remove(id) else {
+            return false;
+        };
+        let key = normalize_exe_path(&game.exe);
+        self.ignored.retain(|p| normalize_exe_path(p) != key);
+        game.deleted_at = 0;
+        self.games.insert(id.to_string(), game);
+        true
+    }
+
+    /// 彻底删除：只删掉库里的记录，磁盘上的游戏文件永远不动。
+    /// 保留忽略标记，避免下次扫描又自动加回来。
+    pub fn delete_forever(&mut self, id: &str) -> bool {
+        let Some(game) = self.trash.remove(id) else {
+            return false;
+        };
+        if !self.is_ignored(&game.exe) {
+            self.ignored.push(PathBuf::from(normalize_exe_path(&game.exe)));
+        }
+        true
+    }
+
+    /// 添加一个扫描根目录，返回是否真的添加（已存在则不重复添加）。
+    /// 用规范化路径比较，避免大小写/斜杠差异导致重复。
+    pub fn add_root(&mut self, path: PathBuf) -> bool {
+        let key = normalize_exe_path(&path);
+        if self.roots.iter().any(|r| normalize_exe_path(r) == key) {
+            return false;
+        }
+        self.roots.push(path);
+        true
+    }
+
+    /// 删除扫描根目录（按索引），该目录下的游戏会移入回收站（可还原）。
+    /// 只改内存中的库，**不删除磁盘上的任何文件**。
+    /// 返回被移入回收站的游戏条目数。
+    pub fn remove_root(&mut self, index: usize) -> usize {
+        let Some(root) = self.roots.get(index).cloned() else {
+            return 0;
+        };
+        self.roots.remove(index);
+        let stale: Vec<String> = self
+            .games
+            .iter()
+            .filter(|(_, g)| path_is_within(&g.root, &root))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut moved = 0;
+        for id in &stale {
+            if self.trash_game(id) {
+                moved += 1;
+            }
+        }
+        moved
+    }
+}
+
+/// 把一组游戏写成 JSON 数组（games 与 trash 共用）。
+fn push_game_array(out: &mut String, games: &HashMap<String, Game>) {
+    let mut sorted: Vec<&Game> = games.values().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    if sorted.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[\n");
+    for (i, g) in sorted.iter().enumerate() {
+        out.push_str("    {");
+        out.push_str(&format!("\"id\": {}, ", json_str(&g.id)));
+        out.push_str(&format!("\"name\": {}, ", json_str(&g.name)));
+        out.push_str(&format!("\"exe\": {}, ", json_str(&win_path(&g.exe))));
+        out.push_str(&format!("\"root\": {}, ", json_str(&win_path(&g.root))));
+        out.push_str(&format!(
+            "\"cover\": {}, ",
+            g.cover
+                .as_ref()
+                .map(|c| json_str(&win_path(c)))
+                .unwrap_or_else(|| "null".into())
+        ));
+        out.push_str(&format!(
+            "\"customCover\": {}, ",
+            g.custom_cover
+                .as_ref()
+                .map(|c| json_str(&win_path(c)))
+                .unwrap_or_else(|| "null".into())
+        ));
+        out.push_str(&format!("\"favorite\": {}, ", g.favorite));
+        out.push_str(&format!("\"plays\": {}, ", g.plays));
+        out.push_str(&format!("\"lastPlayed\": {}, ", g.last_played));
+        out.push_str(&format!("\"playSeconds\": {}, ", g.play_seconds));
+        out.push_str(&format!("\"deletedAt\": {}", g.deleted_at));
+        out.push('}');
+        if i + 1 < sorted.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ]");
+}
+
+/// 从 JSON 对象还原一个游戏条目（games 与 trash 共用）。
+fn parse_game(g: &JsonValue) -> Option<Game> {
+    let id = g.get("id").and_then(|x| x.as_str())?;
+    let exe = g.get("exe").and_then(|x| x.as_str())?;
+    let mut game = Game::new(PathBuf::from(exe));
+    game.id = id.to_string();
+    if let Some(n) = g.get("name").and_then(|x| x.as_str()) {
+        game.name = n.to_string();
+    }
+    game.cover = g.get("cover").and_then(|x| x.as_str()).map(PathBuf::from);
+    game.custom_cover = g
+        .get("customCover")
+        .and_then(|x| x.as_str())
+        .map(PathBuf::from);
+    game.favorite = g.get("favorite").and_then(|x| x.as_bool()).unwrap_or(false);
+    game.plays = g.get("plays").and_then(|x| x.as_num()).unwrap_or(0.0) as u32;
+    game.last_played = g.get("lastPlayed").and_then(|x| x.as_num()).unwrap_or(0.0) as i64;
+    game.play_seconds = g.get("playSeconds").and_then(|x| x.as_num()).unwrap_or(0.0) as i64;
+    game.root = g
+        .get("root")
+        .and_then(|x| x.as_str())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| game.dir.clone());
+    game.deleted_at = g.get("deletedAt").and_then(|x| x.as_num()).unwrap_or(0.0) as i64;
+    Some(game)
+}
+
+/// 合并结果统计
+#[derive(Debug, Default)]
+pub struct MergeResult {
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// 判断游戏条目是否含有「用户数据」，有则不得被自动清理。
+///
+/// 用户数据包括：自定义封面、收藏、游玩记录（次数/时长/上次时间）、用户改过的名字。
+/// 只有 plays==0 && !favorite && customCover==none && 无游玩时长 && 名字未被改过
+/// 的条目才是「纯自动条目」，可以被安全清理。
+fn has_user_data(g: &Game) -> bool {
+    if g.favorite || g.plays > 0 || g.last_played > 0 || g.play_seconds > 0 {
+        return true;
+    }
+    if g.custom_cover.is_some() {
+        return true;
+    }
+    // 名字与目录默认名不同 => 用户改名了
+    if let Some(dir_name) = g.dir.file_name().map(|s| s.to_string_lossy().to_string()) {
+        if g.name != dir_name {
+            return true;
+        }
+    }
+    false
+}
+
+/// 合并扫描结果：
+/// - 同 ID 保留名称/收藏/plays/lastPlayed/playSeconds/customCover
+/// - 自动封面可更新，customCover 永不覆盖
+/// - 清理本次扫描根目录下已不再识别的旧条目（不动磁盘文件）
+/// - **只清理纯自动条目**：任何含用户数据的条目即使本次未扫到也保留
+pub fn merge_scan_result(store: &mut Store, found: Vec<Game>, backup_cleanup: bool) -> MergeResult {
+    let mut result = MergeResult::default();
+    let live: HashSet<String> = found.iter().map(|g| g.id.clone()).collect();
+    let roots = store.roots.clone();
+
+    let stale: Vec<String> = store
+        .games
+        .iter()
+        .filter(|(_, g)| roots.iter().any(|r| path_is_within(&g.root, r)))
+        .filter(|(id, g)| !live.contains(id.as_str()) && !has_user_data(g))
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    if !stale.is_empty() {
+        if backup_cleanup {
+            let _ = backup_config_before_cleanup();
+        }
+        for id in stale {
+            store.games.remove(&id);
+            result.removed += 1;
+        }
+    }
+
+    for g in found {
+        match store.games.get_mut(&g.id) {
+            Some(old) => {
+                // 只更新自动探测字段，用户数据一律保留
+                old.cover = g.cover.clone();
+                old.exe = g.exe.clone();
+                old.dir = g.dir.clone();
+                old.root = g.root.clone();
+            }
+            None => {
+                store.games.insert(g.id.clone(), g);
+                result.added += 1;
+            }
+        }
+    }
+    result
+}
+
+/// path 是否位于 root 之内（含 root 自身），使用规范化 Windows 路径比较。
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let p = normalize_exe_path(path);
+    let r = normalize_exe_path(root);
+    if p == r {
+        return true;
+    }
+    let prefix = if r.ends_with('\\') {
+        r
+    } else {
+        format!("{}\\", r)
+    };
+    p.starts_with(&prefix)
+}
+
+/// 首次自动清理前备份配置（.gamelibrary.json.bak），已存在则不覆盖。
+pub fn backup_config_before_cleanup() -> std::io::Result<bool> {
+    let config = Store::config_path();
+    let backup = PathBuf::from(format!("{}.bak", config.to_string_lossy()));
+    backup_file_once(&config, &backup)
+}
+
+/// 备份一次：目标已存在或源文件不存在时不做任何事。
+pub fn backup_file_once(config: &Path, backup: &Path) -> std::io::Result<bool> {
+    if backup.exists() || !config.exists() {
+        return Ok(false);
+    }
+    std::fs::copy(config, backup)?;
+    Ok(true)
 }
 
 pub fn now_secs() -> i64 {
@@ -263,6 +523,19 @@ pub fn win_path(p: &Path) -> String {
         }
     }
     out
+}
+
+/// 规范化主程序路径，用于忽略列表与去重比较。
+/// 统一为 Windows 反斜杠、小写、去掉 `\\?\` 前缀与尾部分隔符。
+pub fn normalize_exe_path(p: &Path) -> String {
+    let mut s = win_path(p).to_lowercase();
+    while s.starts_with("\\\\?\\") {
+        s = s[4..].to_string();
+    }
+    while s.ends_with('\\') {
+        s.pop();
+    }
+    s
 }
 
 /// 清理路径字符串：截断到第一个 NUL，去除首尾空白

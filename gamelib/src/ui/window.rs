@@ -99,6 +99,8 @@ pub fn run() -> windows::core::Result<()> {
         let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
         let instance = windows::Win32::Foundation::HINSTANCE(module.0);
         let class_name = w!("GameLibraryWindow");
+        // 使用 exe 内嵌资源中的图标（RT_GROUP_ICON ID = 1），运行时不依赖外部 ICO
+        let app_icon = LoadIconW(instance, PCWSTR(1usize as *const u16)).ok();
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -106,6 +108,8 @@ pub fn run() -> windows::core::Result<()> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: class_name,
+            hIcon: app_icon.unwrap_or_default(),
+            hIconSm: app_icon.unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
                 windows::Win32::Graphics::Gdi::GetStockObject(
@@ -134,6 +138,22 @@ pub fn run() -> windows::core::Result<()> {
             instance,
             None,
         )?;
+
+        // 显式设置窗口/任务栏图标（大图标与小图标都来自 exe 内嵌资源）
+        if let Some(hicon) = app_icon {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(hicon.0 as isize),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(hicon.0 as isize),
+            );
+        }
 
         // 设置窗口尺寸并居中（无边框窗口需显式设置，尺寸为物理像素）
         let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
@@ -246,10 +266,12 @@ pub fn run() -> windows::core::Result<()> {
                                 CTX.with(|c| {
                                     let mut c = c.borrow_mut();
                                     if let Some(ctx) = c.as_mut() {
-                                        if !ctx.app.store.roots.iter().any(|r| *r == p) {
-                                            ctx.app.store.roots.push(p);
+                                        // 用规范化路径比较，防止同一目录（大小写/斜杠差异）重复添加
+                                        if ctx.app.store.add_root(p.clone()) {
                                             let _ = ctx.app.store.save();
                                             ctx.app.start_scan();
+                                        } else {
+                                            ctx.app.status = "该目录已在库中".into();
                                         }
                                     }
                                 });
@@ -718,11 +740,19 @@ unsafe extern "system" fn window_proc(
                                     }
                                     let _ = ctx.app.store.save();
                                 } else if let Some(Dialog::ConfirmRemove(id, _)) = dlg {
-                                    ctx.app.store.games.remove(&id);
-                                    if ctx.app.selected.as_deref() == Some(id.as_str()) {
-                                        ctx.app.selected = None;
-                                    }
-                                    let _ = ctx.app.store.save();
+                                    trash_one(ctx, &id);
+                                } else if let Some(Dialog::ConfirmRemoveRoot(idx, _)) = dlg {
+                                    confirm_remove_root(ctx, idx);
+                                } else if let Some(Dialog::ConfirmBatchRemove(_)) = dlg {
+                                    confirm_batch_remove(ctx);
+                                } else if let Some(Dialog::ConfirmRestore(id, _)) = dlg {
+                                    restore_one(ctx, &id);
+                                } else if let Some(Dialog::ConfirmDeleteForever(id, _)) = dlg {
+                                    delete_one_forever(ctx, &id);
+                                } else if let Some(Dialog::ConfirmBatchRestore(_)) = dlg {
+                                    confirm_batch_restore(ctx);
+                                } else if let Some(Dialog::ConfirmBatchDeleteForever(_)) = dlg {
+                                    confirm_batch_delete_forever(ctx);
                                 }
                                 ctx.app.needs_redraw = true;
                             }
@@ -756,6 +786,16 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            // 模态对话框期间的按键由 WM_CHAR 处理，避免回车先启动游戏再执行对话框动作
+            let modal = CTX.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|ctx| ctx.app.dialog.is_some())
+                    .unwrap_or(false)
+            });
+            if modal {
+                return LRESULT(0);
+            }
             let key = wparam.0 as u32;
             CTX.with(|c| {
                 let mut c = c.borrow_mut();
@@ -825,8 +865,9 @@ unsafe fn paint(hwnd: HWND) {
         let phys_scale = renderer.dpi_scale;
         let target = ctx.target.as_ref().unwrap();
 
-        // 轮询后台扫描
+        // 轮询后台扫描与游戏时长统计
         ctx.app.poll_scan();
+        ctx.app.poll_playtime();
 
         // 主题变化时同步窗口描边颜色
         if ctx.last_dark != Some(ctx.app.theme.is_dark) {
@@ -903,11 +944,37 @@ unsafe fn handle_click(ctx: &mut Ctx, hwnd: HWND, x: f32, y: f32) {
                         }
                         Some(Dialog::ConfirmRemove(id, _)) => {
                             if key == "ok" {
-                                ctx.app.store.games.remove(&id);
-                                if ctx.app.selected.as_deref() == Some(id.as_str()) {
-                                    ctx.app.selected = None;
-                                }
-                                let _ = ctx.app.store.save();
+                                trash_one(ctx, &id);
+                            }
+                        }
+                        Some(Dialog::ConfirmRemoveRoot(idx, _)) => {
+                            if key == "ok" {
+                                confirm_remove_root(ctx, idx);
+                            }
+                        }
+                        Some(Dialog::ConfirmBatchRemove(_)) => {
+                            if key == "ok" {
+                                confirm_batch_remove(ctx);
+                            }
+                        }
+                        Some(Dialog::ConfirmRestore(id, _)) => {
+                            if key == "ok" {
+                                restore_one(ctx, &id);
+                            }
+                        }
+                        Some(Dialog::ConfirmDeleteForever(id, _)) => {
+                            if key == "ok" {
+                                delete_one_forever(ctx, &id);
+                            }
+                        }
+                        Some(Dialog::ConfirmBatchRestore(_)) => {
+                            if key == "ok" {
+                                confirm_batch_restore(ctx);
+                            }
+                        }
+                        Some(Dialog::ConfirmBatchDeleteForever(_)) => {
+                            if key == "ok" {
+                                confirm_batch_delete_forever(ctx);
                             }
                         }
                         Some(Dialog::Info(_)) => {}
@@ -1002,6 +1069,60 @@ unsafe fn handle_click(ctx: &mut Ctx, hwnd: HWND, x: f32, y: f32) {
         Some(Hit::Toolbar(ToolbarItem::Theme)) => {
             ctx.app.toggle_theme();
         }
+        Some(Hit::Toolbar(ToolbarItem::Batch)) => {
+            ctx.app.multi_mode = !ctx.app.multi_mode;
+            if !ctx.app.multi_mode {
+                ctx.app.multi_selected.clear();
+                ctx.app.selected = None;
+            }
+            ctx.app.needs_redraw = true;
+        }
+        Some(Hit::BatchAction(key)) => {
+            match key {
+                "all" => {
+                    for id in ctx.app.visible_ids() {
+                        ctx.app.multi_selected.insert(id);
+                    }
+                }
+                "none" => ctx.app.multi_selected.clear(),
+                "favorite" => {
+                    for id in &ctx.app.multi_selected {
+                        if let Some(g) = ctx.app.store.games.get_mut(id) {
+                            g.favorite = true;
+                        }
+                    }
+                    let _ = ctx.app.store.save();
+                }
+                "remove" => {
+                    if !ctx.app.multi_selected.is_empty() {
+                        ctx.app.dialog = Some(Dialog::ConfirmBatchRemove(
+                            ctx.app.multi_selected.len(),
+                        ));
+                    }
+                }
+                "restore" => {
+                    if !ctx.app.multi_selected.is_empty() {
+                        ctx.app.dialog = Some(Dialog::ConfirmBatchRestore(
+                            ctx.app.multi_selected.len(),
+                        ));
+                    }
+                }
+                "delete_forever" => {
+                    if !ctx.app.multi_selected.is_empty() {
+                        ctx.app.dialog = Some(Dialog::ConfirmBatchDeleteForever(
+                            ctx.app.multi_selected.len(),
+                        ));
+                    }
+                }
+                "cancel" => {
+                    ctx.app.multi_mode = false;
+                    ctx.app.multi_selected.clear();
+                }
+                _ => {}
+            }
+            ctx.app.needs_redraw = true;
+            return;
+        }
         Some(Hit::Toolbar(ToolbarItem::SortMenu)) => {
             ctx.app.sort_menu_open = true;
         }
@@ -1013,6 +1134,7 @@ unsafe fn handle_click(ctx: &mut Ctx, hwnd: HWND, x: f32, y: f32) {
                 View::All => "all",
                 View::Recent => "recent",
                 View::Favorite => "favorite",
+                View::Trash => "trash",
                 View::Root(_) => "all",
             }
             .into();
@@ -1021,9 +1143,17 @@ unsafe fn handle_click(ctx: &mut Ctx, hwnd: HWND, x: f32, y: f32) {
         Some(Hit::Sidebar(SidebarHit::AddFolder)) => {
             ctx.pending_action = Some(PendingAction::PickFolder);
         }
+        Some(Hit::Sidebar(SidebarHit::RemoveRoot(idx, name))) => {
+            ctx.app.dialog = Some(Dialog::ConfirmRemoveRoot(idx, name));
+        }
         Some(Hit::Card(id)) => {
-            // 若已选中，则视为双击启动
-            if ctx.app.selected.as_deref() == Some(id.as_str()) {
+            if ctx.app.multi_mode {
+                // 批量模式：点击切换多选，不启动游戏
+                if !ctx.app.multi_selected.remove(&id) {
+                    ctx.app.multi_selected.insert(id);
+                }
+            } else if ctx.app.selected.as_deref() == Some(id.as_str()) {
+                // 普通模式：若已选中，则视为双击启动
                 unsafe { launch_game(ctx, &id) };
             } else {
                 ctx.app.selected = Some(id);
@@ -1033,8 +1163,19 @@ unsafe fn handle_click(ctx: &mut Ctx, hwnd: HWND, x: f32, y: f32) {
             let Some(id) = ctx.app.selected.clone() else { return };
             match key {
                 "launch" => launch_game(ctx, &id),
+                "restore" => {
+                    if let Some(g) = ctx.app.game(&id) {
+                        ctx.app.dialog = Some(Dialog::ConfirmRestore(g.id.clone(), g.name.clone()));
+                    }
+                }
+                "delete_forever" => {
+                    if let Some(g) = ctx.app.game(&id) {
+                        ctx.app.dialog =
+                            Some(Dialog::ConfirmDeleteForever(g.id.clone(), g.name.clone()));
+                    }
+                }
                 "folder" => {
-                    if let Some(g) = ctx.app.store.games.get(&id) {
+                    if let Some(g) = ctx.app.game(&id) {
                         unsafe { open_folder(&g.dir) };
                     }
                 }
@@ -1070,8 +1211,15 @@ unsafe fn handle_click(ctx: &mut Ctx, hwnd: HWND, x: f32, y: f32) {
 unsafe fn handle_right_click(ctx: &mut Ctx, hwnd: HWND, x: f32, y: f32) {
     if let Some(hit) = hit_at(&ctx.hits, x, y) {
         if let Hit::Card(id) = hit {
-            ctx.app.selected = Some(id.clone());
-            ctx.app.context_menu = Some((id, POINT { x: x as i32, y: y as i32 }));
+            if ctx.app.multi_mode {
+                // 批量模式下右键也切换多选
+                if !ctx.app.multi_selected.remove(&id) {
+                    ctx.app.multi_selected.insert(id.clone());
+                }
+            } else {
+                ctx.app.selected = Some(id.clone());
+                ctx.app.context_menu = Some((id, POINT { x: x as i32, y: y as i32 }));
+            }
             return;
         }
     }
@@ -1080,6 +1228,30 @@ unsafe fn handle_right_click(ctx: &mut Ctx, hwnd: HWND, x: f32, y: f32) {
 
 /// 上下文菜单动作
 unsafe fn apply_context_action(ctx: &mut Ctx, hwnd: HWND, id: &str, idx: usize) {
+    // 回收站里的右键菜单：还原 / 打开目录 / 彻底删除
+    if ctx.app.view == View::Trash {
+        match idx {
+            0 => {
+                if let Some(g) = ctx.app.game(id) {
+                    ctx.app.dialog =
+                        Some(Dialog::ConfirmRestore(g.id.clone(), g.name.clone()));
+                }
+            }
+            1 => {
+                if let Some(g) = ctx.app.game(id) {
+                    unsafe { open_folder(&g.dir) };
+                }
+            }
+            2 => {
+                if let Some(g) = ctx.app.game(id) {
+                    ctx.app.dialog =
+                        Some(Dialog::ConfirmDeleteForever(g.id.clone(), g.name.clone()));
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     match idx {
         0 => launch_game(ctx, id),
         1 => {
@@ -1111,23 +1283,58 @@ unsafe fn apply_context_action(ctx: &mut Ctx, hwnd: HWND, id: &str, idx: usize) 
 
 /// 键盘快捷键
 unsafe fn handle_key(ctx: &mut Ctx, hwnd: HWND, key: u32) {
+    // ESC：退出批量模式 / 清除选择
+    if key == 0x1B {
+        if ctx.app.multi_mode {
+            ctx.app.multi_mode = false;
+            ctx.app.multi_selected.clear();
+        } else {
+            ctx.app.selected = None;
+        }
+        return;
+    }
+    // Ctrl+A：批量模式下全选当前视图
+    if key == 0x41 && GetKeyState(VK_CONTROL.0 as i32) < 0 {
+        if ctx.app.multi_mode {
+            for id in ctx.app.visible_ids() {
+                ctx.app.multi_selected.insert(id);
+            }
+        }
+        return;
+    }
     // Ctrl+F 聚焦搜索
     if key == 0x46 && GetKeyState(VK_CONTROL.0 as i32) < 0 {
         ctx.app.search_focused = true;
         return;
     }
-    // Enter 启动选中游戏
+    // Enter 启动选中游戏（批量模式下不启动）
     if key == 0x0D {
-        if let Some(id) = ctx.app.selected.clone() {
-            unsafe { launch_game(ctx, &id) };
+        if !ctx.app.multi_mode {
+            if let Some(id) = ctx.app.selected.clone() {
+                unsafe { launch_game(ctx, &id) };
+            }
         }
         return;
     }
-    // Delete 移除
+    // Delete 移除：批量模式下移除所有选中项
     if key == 0x2E {
-        if let Some(id) = ctx.app.selected.clone() {
-            if let Some(g) = ctx.app.store.games.get(&id) {
-                ctx.app.dialog = Some(Dialog::ConfirmRemove(g.id.clone(), g.name.clone()));
+        let in_trash = ctx.app.view == View::Trash;
+        if ctx.app.multi_mode {
+            if !ctx.app.multi_selected.is_empty() {
+                let n = ctx.app.multi_selected.len();
+                ctx.app.dialog = Some(if in_trash {
+                    Dialog::ConfirmBatchDeleteForever(n)
+                } else {
+                    Dialog::ConfirmBatchRemove(n)
+                });
+            }
+        } else if let Some(id) = ctx.app.selected.clone() {
+            if let Some(g) = ctx.app.game(&id) {
+                ctx.app.dialog = Some(if in_trash {
+                    Dialog::ConfirmDeleteForever(g.id.clone(), g.name.clone())
+                } else {
+                    Dialog::ConfirmRemove(g.id.clone(), g.name.clone())
+                });
             }
         }
         return;
@@ -1147,36 +1354,163 @@ unsafe fn handle_key(ctx: &mut Ctx, hwnd: HWND, key: u32) {
     }
 }
 
-/// 启动游戏
+/// 确认删除来源目录：只改库，不碰磁盘文件；修正当前视图索引。
+fn confirm_remove_root(ctx: &mut Ctx, index: usize) {
+    let removed = ctx.app.store.remove_root(index);
+    // View::Root(i) 索引会因删除而错位：若删除的是当前视图或其之前的目录，回到"全部游戏"
+    if let View::Root(i) = ctx.app.view {
+        if i >= index {
+            ctx.app.view = View::All;
+            ctx.app.store.view = "all".into();
+            ctx.app.selected = None;
+        }
+    }
+    ctx.app.status = format!("已删除目录（{} 个游戏移入回收站，磁盘文件未动）", removed);
+    let _ = ctx.app.store.save();
+}
+
+/// 单个移入回收站：清掉选中态，避免检查器留在已移走的游戏上。
+fn trash_one(ctx: &mut Ctx, id: &str) {
+    ctx.app.store.trash_game(id);
+    if ctx.app.selected.as_deref() == Some(id) {
+        ctx.app.selected = None;
+    }
+    ctx.app.multi_selected.remove(id);
+    ctx.app.status = "已移到回收站（磁盘文件未动）".into();
+    let _ = ctx.app.store.save();
+}
+
+/// 从回收站还原。
+fn restore_one(ctx: &mut Ctx, id: &str) {
+    ctx.app.store.restore_game(id);
+    if ctx.app.selected.as_deref() == Some(id) {
+        ctx.app.selected = None;
+    }
+    ctx.app.multi_selected.remove(id);
+    ctx.app.status = "已还原到游戏库".into();
+    let _ = ctx.app.store.save();
+}
+
+/// 彻底删除：只删库记录，磁盘文件不动。
+fn delete_one_forever(ctx: &mut Ctx, id: &str) {
+    ctx.app.store.delete_forever(id);
+    if ctx.app.selected.as_deref() == Some(id) {
+        ctx.app.selected = None;
+    }
+    ctx.app.multi_selected.remove(id);
+    ctx.app.status = "已从库中彻底删除（磁盘文件未动）".into();
+    let _ = ctx.app.store.save();
+}
+
+/// 批量移入回收站。
+fn confirm_batch_remove(ctx: &mut Ctx) {
+    let ids: Vec<String> = ctx.app.multi_selected.iter().cloned().collect();
+    for id in &ids {
+        ctx.app.store.trash_game(&id);
+    }
+    ctx.app.selected = None;
+    ctx.app.multi_selected.clear();
+    ctx.app.status = format!("已将 {} 个游戏移到回收站（磁盘文件未动）", ids.len());
+    let _ = ctx.app.store.save();
+}
+
+/// 批量还原。
+fn confirm_batch_restore(ctx: &mut Ctx) {
+    let ids: Vec<String> = ctx.app.multi_selected.iter().cloned().collect();
+    for id in &ids {
+        ctx.app.store.restore_game(&id);
+    }
+    ctx.app.selected = None;
+    ctx.app.multi_selected.clear();
+    ctx.app.status = format!("已还原 {} 个游戏", ids.len());
+    let _ = ctx.app.store.save();
+}
+
+/// 批量彻底删除。
+fn confirm_batch_delete_forever(ctx: &mut Ctx) {
+    let ids: Vec<String> = ctx.app.multi_selected.iter().cloned().collect();
+    for id in &ids {
+        ctx.app.store.delete_forever(&id);
+    }
+    ctx.app.selected = None;
+    ctx.app.multi_selected.clear();
+    ctx.app.status = format!("已彻底删除 {} 条库记录（磁盘文件未动）", ids.len());
+    let _ = ctx.app.store.save();
+}
+
+/// 启动游戏，并在后台统计本次运行时长（进程退出后累加到 play_seconds）。
 unsafe fn launch_game(ctx: &mut Ctx, id: &str) {
+    // 回收站里的条目只是库记录，不允许启动
+    if ctx.app.view == View::Trash {
+        return;
+    }
     let Some(game) = ctx.app.store.games.get(id) else {
         return;
     };
     let exe = game.exe.clone();
     let dir = game.dir.clone();
+    let name = game.name.clone();
     ctx.app.store.mark_played(id);
     let _ = ctx.app.store.save();
+    let tx = ctx.app.playtime_tx.clone();
+    let game_id = id.to_string();
 
     unsafe {
-        let mut verb: Vec<u16> = "open".encode_utf16().collect();
-        verb.push(0);
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
         let mut file: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
         file.push(0);
         let mut dirw: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
         dirw.push(0);
-        let res = ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            None,
-            PCWSTR(dirw.as_ptr()),
-            SW_SHOWNORMAL,
-        );
-        if res.0 as isize <= 32 {
-            ctx.app.status = "启动失败：找不到可执行文件".into();
-        } else {
-            ctx.app.status = format!("已启动：{}", ctx.app.store.games.get(id).map(|g| g.name.clone()).unwrap_or_default());
+
+        // 用 ShellExecuteExW + SEE_MASK_NOCLOSEPROCESS 取得进程句柄，
+        // 才能在游戏退出时算出真实运行时长。
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpDirectory: PCWSTR(dirw.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let ok = ShellExecuteExW(&mut sei).is_ok();
+        if !ok || sei.hProcess.is_invalid() {
+            // 兜底：某些程序不返回进程句柄时退回普通启动，不计时长
+            let res = ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                None,
+                PCWSTR(dirw.as_ptr()),
+                SW_SHOWNORMAL,
+            );
+            if res.0 as isize <= 32 {
+                ctx.app.status = "启动失败：找不到可执行文件".into();
+            } else {
+                ctx.app.status = format!("已启动：{}", name);
+            }
+            return;
         }
+
+        ctx.app.status = format!("已启动：{}", name);
+        // 后台线程等待进程退出，把运行时长回传给 UI 累加。
+        // HANDLE 不是 Send，转成 isize 传递，线程内再还原为 HANDLE。
+        let handle_raw = sei.hProcess.0 as isize;
+        std::thread::spawn(move || {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::Threading::WaitForSingleObject;
+            let handle = HANDLE(handle_raw as *mut core::ffi::c_void);
+            let start = std::time::Instant::now();
+            unsafe {
+                // INFINITE = 0xFFFFFFFF：一直等到游戏进程结束
+                let _ = WaitForSingleObject(handle, 0xFFFF_FFFF);
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+            let secs = start.elapsed().as_secs() as u32;
+            if let Some(tx) = tx {
+                let _ = tx.send((game_id, secs));
+            }
+        });
     }
 }
 

@@ -1,21 +1,30 @@
 # 本机运行数据（含本地绝对路径、游戏列表，不上传）
 .gamelibrary.json
 *.gamelibrary.json
+.gamelibrary.json.bak
 
 # 构建产物
 gamelib/target/
 target/
+_build/
+_test/
+_t2/
+_t3/
 **/*.rs.bk
 
 # 便携版可执行文件（通过 Releases 分发，不进仓库）
 游戏库.exe
 gamelib.exe
+backup_*.exe
+
+# 设计稿源图（构建只需要 assets/gamelib.ico）
+assets/*.png
 
 # 本地工具/调试临时文件
 _ghtmp/
 _tmp/
 _pylibs/
-*.png
+deliverables/
 *.bmp
 .workbuddy/
 
